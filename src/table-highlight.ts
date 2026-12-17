@@ -1,5 +1,9 @@
 import type { EditorView } from "@codemirror/view";
+import type { HighlightTarget } from "./callout-highlight";
+import { countOccurrences, locateVisibleText, splitLines, visibleText, withoutWhitespace, type Line } from "./markdown-text";
 import type { TrackedAnchor } from "./tracking";
+
+export { visibleText };
 
 /** How one anchor is drawn: its highlight classes, and replacement text to show after it (suggestions). */
 export interface AnchorStyle {
@@ -11,7 +15,7 @@ export interface AnchorStyle {
  * Live Preview renders tables as widgets that replace the source with a
  * <table>, and CodeMirror doesn't draw mark decorations inside replaced
  * ranges, so highlights would vanish in tables. This module finds the cell an
- * anchor is in and draws the highlight directly into the rendered table.
+ * anchor is in and locates the rendered DOM range to highlight.
  * (Adapted from Tandem Comments.)
  */
 
@@ -33,21 +37,6 @@ export interface ParsedTable {
 
 /** A GFM table delimiter row, e.g. `| --- | :--: |`. */
 const DELIMITER = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/;
-
-interface Line {
-  text: string;
-  from: number;
-}
-
-function splitLines(text: string, limit: number): Line[] {
-  const lines: Line[] = [];
-  let from = 0;
-  for (const part of text.slice(0, limit).split("\n")) {
-    lines.push({ text: part, from });
-    from += part.length + 1; // +1 for the removed "\n"
-  }
-  return lines;
-}
 
 /**
  * Splits a table row into cell content spans (document offsets). Empty edge
@@ -119,9 +108,9 @@ export function findTables(text: string, limit: number = text.length): ParsedTab
 export function rangesTouchTable(
   text: string,
   proseLen: number,
-  ranges: { from: number; to: number }[]
+  ranges: { from: number; to: number }[],
+  tables: ParsedTable[] = findTables(text, proseLen)
 ): boolean {
-  const tables = findTables(text, proseLen);
   return tables.some((t) => ranges.some((r) => r.from <= t.to && r.to >= t.from));
 }
 
@@ -133,28 +122,9 @@ export function locateCell(table: ParsedTable, pos: number): Cell | null {
   return null;
 }
 
-/**
- * The visible text of an inline Markdown span, with syntax stripped so it
- * matches the rendered cell's textContent (e.g. `**Price**` → `Price`). The
- * anchored source text includes syntax, but the table DOM only has rendered
- * text, so that's what gets searched for.
- */
-export function visibleText(md: string): string {
-  return md
-    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2") // [[target|alias]] → alias
-    .replace(/\[\[([^\]]+)\]\]/g, "$1") // [[target]] → target
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1") // [Label](url) / ![alt](url) → Label
-    .replace(/(\*\*|__)(.+?)\1/g, "$2") // **bold** / __bold__
-    .replace(/(\*|_)(.+?)\1/g, "$2") // *italic* / _italic_
-    .replace(/~~(.+?)~~/g, "$1") // ~~strikethrough~~
-    .replace(/==(.+?)==/g, "$1") // ==highlight==
-    .replace(/`([^`]+)`/g, "$1"); // `code`
-}
-
 /** The rendered <table> whose source position falls inside the table block. */
-function findDomTable(view: EditorView, table: ParsedTable): HTMLTableElement | null {
-  const tables = view.contentDOM.querySelectorAll("table");
-  for (const el of Array.from(tables)) {
+function findDomTable(view: EditorView, table: ParsedTable, tables: HTMLTableElement[]): HTMLTableElement | null {
+  for (const el of tables) {
     let pos: number;
     try {
       pos = view.posAtDOM(el);
@@ -166,7 +136,7 @@ function findDomTable(view: EditorView, table: ParsedTable): HTMLTableElement | 
   return null;
 }
 
-/** The rendered cell for a source (row, col): row 0 is the header, row ≥ 2 is body row row-2. */
+/** The rendered cell for a source (row, col): row 0 is the header, row >= 2 is body row row-2. */
 function domCell(domTable: HTMLTableElement, cell: Cell): HTMLTableCellElement | null {
   if (cell.row === 0) {
     const headerRow = domTable.tHead?.rows[0] ?? domTable.rows[0];
@@ -176,122 +146,40 @@ function domCell(domTable: HTMLTableElement, cell: Cell): HTMLTableCellElement |
   return body?.rows[cell.row - 2]?.cells[cell.col] ?? null;
 }
 
-/** Wraps [start, start+len) of the element's text in <span class="sm-highlight">, across text nodes. */
-function wrapRange(
-  root: HTMLElement,
-  start: number,
-  len: number,
-  id: string,
-  style: AnchorStyle,
-  onClick: (id: string) => void
-): boolean {
-  const doc = root.ownerDocument;
-  const end = start + len;
-  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  const targets: { node: Text; s: number; e: number }[] = [];
-  let pos = 0;
-  let n: Node | null;
-  while ((n = walker.nextNode())) {
-    const node = n as Text;
-    const nodeLen = node.nodeValue?.length ?? 0;
-    const nodeStart = pos;
-    const nodeEnd = pos + nodeLen;
-    if (nodeEnd > start && nodeStart < end) {
-      targets.push({ node, s: Math.max(0, start - nodeStart), e: Math.min(nodeLen, end - nodeStart) });
-    }
-    pos = nodeEnd;
-    if (pos >= end) break;
-  }
-  if (targets.length === 0) return false;
-  // CodeMirror's event handlers don't reach the table widget's DOM, so the
-  // listener goes on the span. The event is swallowed so the widget doesn't
-  // switch to its editing mode, where the highlight would disappear; click
-  // elsewhere in the cell to edit it.
-  const makeSpan = (className: string): HTMLSpanElement => {
-    const span = doc.createElement("span");
-    span.className = className;
-    span.dataset.smId = id;
-    span.dataset.smTable = "1";
-    const swallow = (e: Event) => {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-    };
-    span.addEventListener("pointerdown", (e) => {
-      swallow(e);
-      onClick(id);
-    });
-    span.addEventListener("mousedown", swallow);
-    span.addEventListener("click", swallow);
-    return span;
-  };
-  let last: HTMLSpanElement | null = null;
-  for (const t of targets) {
-    const range = doc.createRange();
-    range.setStart(t.node, t.s);
-    range.setEnd(t.node, t.e);
-    const span = makeSpan(style.className);
-    try {
-      range.surroundContents(span);
-    } catch {
-      return false;
-    }
-    last = span;
-  }
-  if (last && style.insert) {
-    const insert = makeSpan("sm-suggestion-insert");
-    insert.textContent = style.insert;
-    last.after(insert);
-  }
-  return true;
-}
-
-/** Removes every table highlight this module injected (before re-applying). */
-export function clearTableHighlights(view: EditorView): void {
-  view.contentDOM.querySelectorAll<HTMLElement>("span.sm-suggestion-insert[data-sm-table]").forEach((span) => span.remove());
-  view.contentDOM.querySelectorAll<HTMLElement>("span.sm-highlight[data-sm-table]").forEach((span) => {
-    const parent = span.parentNode;
-    if (!parent) return;
-    while (span.firstChild) parent.insertBefore(span.firstChild, span);
-    parent.removeChild(span);
-    parent.normalize();
-  });
-}
-
 /**
- * Draws the highlight of every anchor inside a rendered table directly into
- * the table DOM. Idempotent: previous highlights are cleared first.
+ * Locates anchor [from, to) inside a rendered table cell, returning the element
+ * from `cellOf` and the character range within its `textContent`.
  */
-export function applyTableHighlights(
-  view: EditorView,
-  anchors: TrackedAnchor[],
+export function locateInTable<T extends { textContent: string | null }>(
   text: string,
-  proseLen: number,
-  onClick: (id: string) => void,
-  styleOf: (anchor: TrackedAnchor) => AnchorStyle = () => ({ className: "sm-highlight", insert: null })
-): void {
-  clearTableHighlights(view);
-  const tables = findTables(text, proseLen);
-  if (tables.length === 0) return;
-  for (const a of anchors) {
-    // Guard each anchor so one odd case doesn't break the other highlights.
-    try {
-      const table = tables.find((t) => a.from >= t.from && a.to <= t.to);
-      if (!table) continue;
-      const cell = locateCell(table, a.from);
-      if (!cell) continue;
-      const domTable = findDomTable(view, table);
-      if (!domTable) continue;
-      const cellEl = domCell(domTable, cell);
-      if (!cellEl) continue;
-      // Source offsets don't match the rendered cell text: inline Markdown
-      // syntax is removed when rendered, and syntax before the anchor shifts
-      // the offset. So search the rendered text instead of computing.
-      const visible = visibleText(text.slice(a.from, a.to));
-      if (!visible) continue;
-      const k = cellEl.textContent?.indexOf(visible) ?? -1;
-      if (k >= 0) wrapRange(cellEl, k, visible.length, a.id, styleOf(a), onClick);
-    } catch {
-      // Ignore; this anchor just isn't highlighted in this pass.
-    }
-  }
+  tables: ParsedTable[],
+  from: number,
+  to: number,
+  cellOf: (table: ParsedTable, cell: Cell) => T | null
+): { root: T; start: number; end: number } | null {
+  const table = tables.find((t) => from >= t.from && to <= t.to);
+  if (!table) return null;
+  const cell = locateCell(table, from);
+  if (!cell) return null;
+  const visible = withoutWhitespace(visibleText(text.slice(from, to))).text;
+  if (!visible) return null;
+  const root = cellOf(table, cell);
+  if (!root) return null;
+  const before = withoutWhitespace(visibleText(text.slice(cell.from, from))).text;
+  const span = locateVisibleText(root.textContent ?? "", visible, countOccurrences(before, visible));
+  return span && { root, ...span };
+}
+
+/** Locates where inside a rendered <table> DOM an anchor should be highlighted. */
+export function locateTableHighlight(
+  view: EditorView,
+  anchor: TrackedAnchor,
+  text: string,
+  tables: ParsedTable[],
+  domTables: HTMLTableElement[]
+): HighlightTarget | null {
+  return locateInTable(text, tables, anchor.from, anchor.to, (table, cell) => {
+    const domTable = findDomTable(view, table, domTables);
+    return domTable && domCell(domTable, cell);
+  });
 }

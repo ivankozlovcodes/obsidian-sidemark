@@ -12,10 +12,12 @@ import {
 } from "@codemirror/view";
 import { type Editor, editorInfoField, setIcon } from "obsidian";
 import { applyTrackedPosition, PERSIST_MIN_SIMILARITY, resolveComment } from "./anchoring";
+import { findCallouts, type ParsedCallout } from "./callout-highlight";
 import { buildThreads, type Comment, isResolved, suggestionOf } from "./model";
 import type { SidecarStore } from "./store";
-import { type AnchorStyle, applyTableHighlights, rangesTouchTable } from "./table-highlight";
+import { type AnchorStyle, findTables, type ParsedTable, rangesTouchTable } from "./table-highlight";
 import { isFullReplace, mapAnchors, type TrackedAnchor } from "./tracking";
+import { applyWidgetHighlights, clearWidgetHighlights } from "./widget-highlight";
 import { wordDiff } from "./word-diff";
 
 /** How long typing must pause before tracked positions are written to the sidecar. */
@@ -152,6 +154,8 @@ export class AnchorTracker {
   private readonly unconfirmed = new Set<string>();
   /** Comments whose quote appears more than once with nothing to tell the copies apart. */
   private readonly ambiguous = new Set<string>();
+  private widgetDoc: Text | null = null;
+  private widgetSnapshot: { text: string; tables: ParsedTable[]; callouts: ParsedCallout[] } | null = null;
 
   constructor(
     readonly view: EditorView,
@@ -159,7 +163,16 @@ export class AnchorTracker {
   ) {
     this.unregister = host.registerTracker(this);
     this.attach(this.currentPath(), view.state.doc.toString());
-    this.scheduleTableHighlight();
+    this.scheduleWidgetHighlight();
+  }
+
+  private widgetsFor(text?: string): { text: string; tables: ParsedTable[]; callouts: ParsedCallout[] } {
+    if (this.widgetDoc !== this.view.state.doc || !this.widgetSnapshot) {
+      const raw = text ?? this.view.state.doc.toString();
+      this.widgetDoc = this.view.state.doc;
+      this.widgetSnapshot = { text: raw, tables: findTables(raw, raw.length), callouts: findCallouts(raw, raw.length) };
+    }
+    return this.widgetSnapshot;
   }
 
   /** The Obsidian editor wrapping this tracker's CodeMirror instance, when there is one. */
@@ -334,7 +347,7 @@ export class AnchorTracker {
   }
 
   update(u: ViewUpdate): void {
-    if (u.docChanged || u.selectionSet || u.viewportChanged) this.scheduleTableHighlight();
+    if (u.docChanged || u.selectionSet || u.viewportChanged) this.scheduleWidgetHighlight();
     const path = this.currentPath();
     if (path !== this.notePath) {
       this.attach(path, u.startState.doc.toString());
@@ -351,7 +364,7 @@ export class AnchorTracker {
         const mapped = mapAnchors(this.anchors, u.changes);
         const ranges: { from: number; to: number }[] = [];
         u.changes.iterChangedRanges((_fromA, _toA, fromB, toB) => ranges.push({ from: fromB, to: toB }));
-        if (rangesTouchTable(text, text.length, ranges)) {
+        if (rangesTouchTable(text, text.length, ranges, this.widgetsFor(text).tables)) {
           // Obsidian reformats a whole table on edit, which collapses anchors
           // inside it; recover those by their text instead of losing them.
           const survived = new Set(mapped.map((a) => a.id));
@@ -365,7 +378,7 @@ export class AnchorTracker {
     }
     if (resync) {
       this.resync(text, false);
-      this.scheduleTableHighlight();
+      this.scheduleWidgetHighlight();
     }
     if (u.selectionSet || u.docChanged || resync) this.updateActive(u.state.selection.main.head, u.selectionSet);
     for (const tr of u.transactions) {
@@ -374,7 +387,7 @@ export class AnchorTracker {
         if (e.is(showThreadEffect)) {
           this.activeId = e.value;
           this.activeFromSidebar = e.value !== null;
-          this.scheduleTableHighlight();
+          this.scheduleWidgetHighlight();
         }
       }
     }
@@ -564,16 +577,28 @@ export class AnchorTracker {
     return Decoration.set(ranges, true);
   }
 
-  /** Live Preview renders tables as widgets that swallow mark decorations, so those highlights are drawn into the DOM directly. */
-  private scheduleTableHighlight(): void {
+  /** Live Preview renders tables and callouts as widgets that swallow mark decorations, so those highlights are drawn into the DOM directly. */
+  private scheduleWidgetHighlight(): void {
     this.view.requestMeasure({
-      key: "sm-table-highlight",
+      key: "sm-widget-highlight",
       read: () => null,
       write: () => {
+        if (this.destroyed) return;
+        if (this.anchors.length === 0) {
+          clearWidgetHighlights(this.view);
+          return;
+        }
         const doc = this.view.state.doc;
-        const text = doc.toString();
-        applyTableHighlights(this.view, this.anchors, text, text.length, (id) => this.openThread(id), (a) =>
-          this.tableStyleOf(a, doc)
+        const { text, tables, callouts } = this.widgetsFor();
+        applyWidgetHighlights(
+          this.view,
+          this.anchors,
+          text,
+          text.length,
+          (id) => this.openThread(id),
+          (a) => this.tableStyleOf(a, doc),
+          tables,
+          callouts
         );
       },
     });
