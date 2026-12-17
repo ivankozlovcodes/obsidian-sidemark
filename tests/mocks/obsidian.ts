@@ -26,3 +26,25 @@ export class PluginSettingTab {
 
   refreshDomState(): void {}
 }
+
+export function prepareFuzzySearch(query: string): (text: string) => { score: number; matches: [number, number][] } | null {
+  const needle = query.toLowerCase();
+  return (text: string) => {
+    const hay = text.toLowerCase();
+    const idx = hay.indexOf(needle);
+    if (idx !== -1) {
+      // Exact prefix / substring matches score higher than scattered subsequence matches.
+      return { score: idx === 0 ? 0 : -idx * 0.01, matches: [[idx, idx + needle.length]] };
+    }
+    let qi = 0;
+    let first = -1;
+    for (let i = 0; i < hay.length && qi < needle.length; i++) {
+      if (hay[i] === needle[qi]) {
+        if (first === -1) first = i;
+        qi++;
+      }
+    }
+    if (qi < needle.length) return null;
+    return { score: -1 - first * 0.01, matches: [] };
+  };
+}

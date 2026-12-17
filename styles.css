@@ -759,3 +759,16 @@
     grid-area: controls;
   }
 }
+
+/* Wikilink autocomplete popover for sidebar comment composers. */
+.sm-wikilink-suggest {
+  position: fixed;
+  z-index: var(--layer-popover, 50);
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+.sm-wikilink-suggest .suggestion-note {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}

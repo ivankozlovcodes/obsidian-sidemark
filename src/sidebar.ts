@@ -35,6 +35,7 @@ import {
 import { shouldSubmitComment } from "./settings-model";
 import { hasTextSelectedIn } from "./text-selection";
 import { formatSidebarTimestamp, shortTimestamp } from "./timestamp";
+import { attachWikilinkSuggest, closeActiveSuggest } from "./wikilink-suggest";
 import { wordDiff } from "./word-diff";
 
 export const VIEW_TYPE_SIDEMARK = "sidemark-sidebar";
@@ -154,6 +155,10 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
     this.requestRender(true);
   }
 
+  async onClose(): Promise<void> {
+    closeActiveSuggest();
+  }
+
   /** Called when live anchor positions for a note changed. */
   anchorsChanged(notePath: string): void {
     if (notePath === this.app.workspace.getActiveFile()?.path) this.requestRender(false);
@@ -265,6 +270,7 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
 
     const container = this.contentEl;
     const prevScroll = container.scrollTop;
+    closeActiveSuggest();
     container.empty();
     container.addClass("sm-sidebar");
 
@@ -425,6 +431,7 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
       attr: { placeholder: "Comment…", rows: "3", "aria-label": "New comment" },
     });
     autoGrow(input);
+    attachWikilinkSuggest(this.app, input, file.path);
     window.setTimeout(() => input.focus(), 0);
     let saving = false;
     const save = (): void => {
@@ -459,6 +466,7 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
     });
     replacement.value = draft.anchor.selected_text;
     autoGrow(replacement);
+    attachWikilinkSuggest(this.app, replacement, file.path);
     const deletionHint = card.createDiv({ text: "This suggests deleting the selected text.", cls: "sm-field-hint" });
     const preview = card.createDiv({ cls: "sm-suggestion-diff sm-draft-preview", attr: { "aria-label": "Preview of the change" } });
     const updateHint = (): void => {
@@ -474,6 +482,7 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
       attr: { placeholder: "Why this change?", rows: "2", "aria-label": "Suggestion explanation" },
     });
     autoGrow(note);
+    attachWikilinkSuggest(this.app, note, file.path);
     const actions = card.createDiv({ cls: "sm-actions" });
     const save = actions.createEl("button", { text: "Add suggestion", cls: "mod-cta" });
     setTooltip(save, `Add suggestion (${this.submitShortcutLabel()})`);
@@ -841,6 +850,7 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
         attr: { placeholder: "Reply…", rows: "2", "aria-label": "Reply" },
       });
       autoGrow(reply);
+      attachWikilinkSuggest(this.app, reply, file.path);
       const cancel = (): void => {
         reply.value = "";
         this.setPendingInput(card, false);
@@ -937,6 +947,7 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
       textEl.replaceWith(input);
       // Fit only once the box is in place; detached, it has nothing to measure.
       autoGrow(input);
+      attachWikilinkSuggest(this.app, input, file.path);
       const editActions = row.createDiv({ cls: "sm-actions sm-edit-actions" });
       const save = editActions.createEl("button", { text: "Save", cls: "mod-cta" });
       setTooltip(save, `Save (${this.submitShortcutLabel()})`);
