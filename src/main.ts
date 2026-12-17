@@ -65,6 +65,7 @@ import {
   REQUIRED_API_VERSION,
 } from "./rest-api";
 import { commentsOpenApiDescription } from "./openapi";
+import { type OrphanNoteCandidate, repairOrphanedSidecars } from "./repair-orphans";
 import { type CommentsBackend, CommentsApi } from "./rest-comments";
 import { SidemarkSettingTab } from "./settings";
 import { DEFAULT_SETTINGS, parseSettings, settingsEffects, type SidemarkSettings } from "./settings-model";
@@ -211,6 +212,12 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
       name: "Convert tandem-comments blocks in all notes",
       icon: "arrow-right-left",
       callback: () => void this.migrateTandem(),
+    });
+    this.addCommand({
+      id: "repair-orphaned-sidecars",
+      name: "Repair orphaned sidecars",
+      icon: "wrench",
+      callback: () => void this.repairOrphanedSidecars(),
     });
 
     this.registerEvent(
@@ -814,6 +821,32 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
 
   async migrateTandem(): Promise<void> {
     await migrateTandemComments(this);
+  }
+
+  async repairOrphanedSidecars(): Promise<void> {
+    const adapter = this.app.vault.adapter;
+    const filesByPath = new Map(this.app.vault.getMarkdownFiles().map((f) => [f.path, f]));
+    const result = await repairOrphanedSidecars({
+      list: (dir) => adapter.list(dir),
+      exists: (path) => adapter.exists(path),
+      read: (path) => adapter.read(path),
+      getMarkdownFiles: () => [...filesByPath.values()].map((f) => ({ path: f.path, name: f.name })),
+      readNote: async (candidate: OrphanNoteCandidate) => {
+        const file = filesByPath.get(candidate.path);
+        return file ? this.app.vault.cachedRead(file) : adapter.read(candidate.path);
+      },
+      moveSidecar: async (oldNotePath, newNotePath) => {
+        const outcome = await this.store.noteRenamed(oldNotePath, newNotePath);
+        this.readStateRenamed(outcome, oldNotePath, newNotePath);
+        return outcome;
+      },
+    });
+    for (const view of this.sidebars()) view.requestRender(true);
+    const parts: string[] = [];
+    if (result.repaired.length > 0) parts.push(`repaired ${result.repaired.length}`);
+    if (result.ambiguous.length > 0) parts.push(`${result.ambiguous.length} ambiguous (skipped)`);
+    if (result.unmatched.length > 0) parts.push(`${result.unmatched.length} unmatched`);
+    new Notice(parts.length > 0 ? `Sidemark: ${parts.join(", ")}.` : "Sidemark: no orphaned sidecars found.");
   }
 
   // ── Local REST API ────────────────────────────────────────
