@@ -28,6 +28,10 @@
   background-color: var(--background-secondary);
 }
 
+.mod-root .sm-header {
+  background-color: var(--background-primary);
+}
+
 /* A pinned header stops at the list's padding; this covers the strip above
    it, so threads don't show through as they scroll past. */
 .sm-header::before {

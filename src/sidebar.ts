@@ -1,15 +1,17 @@
 import {
+  FileView,
   type HoverParent,
   type HoverPopover,
-  ItemView,
   Keymap,
   MarkdownRenderer,
   Menu,
   Notice,
   type PaneType,
+  Platform,
   setIcon,
   setTooltip,
   type TFile,
+  type ViewStateResult,
   type WorkspaceLeaf,
 } from "obsidian";
 import { resolveAuthorColor } from "./author-color";
@@ -33,6 +35,7 @@ import {
   type SuggestionFailure,
 } from "./mutations";
 import { shouldSubmitComment } from "./settings-model";
+import { isBoundLeaf, readLeafGroup, readLeafPinned, sidebarDisplayText } from "./sidebar-routing";
 import { hasTextSelectedIn } from "./text-selection";
 import { formatSidebarTimestamp, shortTimestamp } from "./timestamp";
 import { attachWikilinkSuggest, closeActiveSuggest } from "./wikilink-suggest";
@@ -82,7 +85,7 @@ export function suggestionFailureMessage(reason: SuggestionFailure | "no-editor"
   }
 }
 
-export class SidemarkSidebar extends ItemView implements HoverParent {
+export class SidemarkSidebar extends FileView implements HoverParent {
   hoverPopover: HoverPopover | null = null;
   private draft: Draft | null = null;
   private showResolved: boolean;
@@ -108,12 +111,15 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
   private pendingScrollId: string | null = null;
   private renderQueued = false;
   private rendering: Promise<void> = Promise.resolve();
+  private closed = false;
 
   constructor(
     leaf: WorkspaceLeaf,
     private readonly plugin: SidemarkPlugin
   ) {
     super(leaf);
+    this.navigation = false;
+    this.allowNoFile = true;
     this.showResolved = plugin.settings.showResolvedByDefault;
   }
 
@@ -122,23 +128,135 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
   }
 
   getDisplayText(): string {
-    return "Comments";
+    return sidebarDisplayText(this.file?.basename ?? null, this.isBound(), Platform.isMobile);
   }
 
   getIcon(): string {
     return "message-square";
   }
 
+  canAcceptExtension(_extension: string): boolean {
+    return true;
+  }
+
+  isBound(): boolean {
+    return isBoundLeaf(this.leafGroup(), readLeafPinned(this.leaf));
+  }
+
+  leafGroup(): string | null {
+    return readLeafGroup(this.leaf);
+  }
+
+  private resetThreadUiState(nextPath: string | null): void {
+    this.reanchoringId = null;
+    this.focusedId = null;
+    this.opened = null;
+    this.lastUnreadShown = null;
+    this.pendingScrollId = null;
+    if (this.draft && this.draft.filePath !== nextPath) this.draft = null;
+  }
+
+  async syncToFile(file: TFile | null): Promise<void> {
+    if (file === this.file) return;
+    await super.setState({ file: file?.path ?? "", sync: true }, { history: false });
+  }
+
+  getState(): Record<string, unknown> {
+    if (!this.isBound()) return {};
+    return super.getState();
+  }
+
+  async setState(state: unknown, result: ViewStateResult): Promise<void> {
+    const raw = typeof state === "object" && state !== null ? { ...(state as Record<string, unknown>) } : {};
+    if (!Object.prototype.hasOwnProperty.call(raw, "file") && this.app.workspace.layoutReady && !this.isBound()) {
+      raw.file = this.app.workspace.getActiveFile()?.path ?? "";
+    }
+    await super.setState(raw, result);
+  }
+
+  async onLoadFile(file: TFile): Promise<void> {
+    await super.onLoadFile(file);
+    if (this.renderedFile?.path !== file.path) {
+      this.resetThreadUiState(file.path);
+    }
+    if (this.app.workspace.layoutReady) this.requestRender(true);
+  }
+
+  async onUnloadFile(file: TFile): Promise<void> {
+    await super.onUnloadFile(file);
+    this.resetThreadUiState(null);
+    if (this.app.workspace.layoutReady) this.requestRender(true);
+  }
+
+  async onRename(file: TFile): Promise<void> {
+    await super.onRename(file);
+    if (file === this.file) {
+      this.refreshLeafTitle();
+      this.requestRender(false);
+    }
+  }
+
+  private refreshLeafTitle(): void {
+    const titleEl = (this as unknown as { titleEl?: HTMLElement }).titleEl;
+    titleEl?.setText(this.getDisplayText());
+    const leaf = this.leaf as unknown as { updateHeader?: () => void };
+    leaf.updateHeader?.();
+  }
+
+  private async handleGroupChange(group: string | null): Promise<void> {
+    if (group) {
+      const peers = this.app.workspace.getGroupLeaves(group);
+      for (const peer of peers) {
+        if (peer === this.leaf) continue;
+        let peerFile: TFile | null = null;
+        if (peer.view instanceof FileView) {
+          peerFile = peer.view.file;
+        } else {
+          const stateFile = peer.getViewState().state?.file;
+          if (typeof stateFile === "string") {
+            const candidate = this.app.vault.getFileByPath(stateFile);
+            if (candidate) peerFile = candidate;
+          }
+        }
+        if (peerFile) {
+          await this.syncToFile(peerFile);
+          break;
+        }
+      }
+    } else if (!this.isBound()) {
+      await this.syncToFile(this.app.workspace.getActiveFile());
+    }
+    this.refreshLeafTitle();
+  }
+
+  private async handlePinnedChange(): Promise<void> {
+    if (!this.isBound()) {
+      await this.syncToFile(this.app.workspace.getActiveFile());
+    }
+    this.refreshLeafTitle();
+  }
+
   async onOpen(): Promise<void> {
+    this.closed = false;
+    await super.onOpen();
     this.registerEvent(
-      this.app.workspace.on("file-open", () => {
-        this.reanchoringId = null;
-        this.requestRender(true);
+      this.app.workspace.on("file-open", (file) => {
+        if (!this.isBound()) void this.syncToFile(file);
+      })
+    );
+    this.registerEvent(
+      this.leaf.on("group-change", (group) => {
+        void this.handleGroupChange(group || null);
+      })
+    );
+    this.registerEvent(
+      this.leaf.on("pinned-change", () => {
+        void this.handlePinnedChange();
       })
     );
     this.register(
       this.plugin.store.onChange((change) => {
-        if (change.notePath === this.app.workspace.getActiveFile()?.path) this.requestRender(false);
+        if (change.notePath === this.file?.path) this.requestRender(false);
       })
     );
     this.registerInterval(window.setInterval(() => this.refreshTimestamps(), 60_000));
@@ -149,19 +267,33 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
         return;
       }
       this.clearFocus();
-      const file = this.app.workspace.getActiveFile();
+      const file = this.file;
       if (file) this.plugin.showThreadInEditor(file, null);
     });
-    this.requestRender(true);
+    if (!this.app.workspace.layoutReady) {
+      this.app.workspace.onLayoutReady(() => {
+        if (this.closed) return;
+        if (!this.isBound()) {
+          void this.syncToFile(this.app.workspace.getActiveFile());
+        } else {
+          this.refreshLeafTitle();
+        }
+        this.requestRender(true);
+      });
+    } else {
+      this.requestRender(true);
+    }
   }
 
   async onClose(): Promise<void> {
+    this.closed = true;
     closeActiveSuggest();
+    await super.onClose();
   }
 
   /** Called when live anchor positions for a note changed. */
   anchorsChanged(notePath: string): void {
-    if (notePath === this.app.workspace.getActiveFile()?.path) this.requestRender(false);
+    if (notePath === this.file?.path) this.requestRender(false);
   }
 
   startDraft(draft: Draft): void {
@@ -170,7 +302,8 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
   }
 
   /** The editor's cursor moved into a thread's passage (`id`) or out of all of them (null). */
-  followCursor(id: string | null): void {
+  followCursor(notePath: string, id: string | null): void {
+    if (this.file?.path !== notePath) return;
     // The user is selecting the re-anchored thread's new passage; keep it selected.
     if (this.reanchoringId !== null) return;
     if (id) this.focusThread(id);
@@ -264,8 +397,9 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
   }
 
   private async render(): Promise<void> {
-    const file = this.app.workspace.getActiveFile();
+    const file = this.file;
     const threads = file && file.extension === "md" ? await this.plugin.resolveThreads(file) : null;
+    if (file !== this.file) return;
     const state = file ? this.plugin.store.peek(file.path) : undefined;
 
     const container = this.contentEl;
@@ -275,7 +409,12 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
     container.addClass("sm-sidebar");
 
     if (!file || !threads) {
-      container.createDiv({ text: "No active Markdown note.", cls: "sm-empty" });
+      this.renderedFile = null;
+      this.renderedThreads.clear();
+      container.createDiv({
+        text: file ? "Comments are only supported for Markdown notes." : "No active Markdown note.",
+        cls: "sm-empty",
+      });
       return;
     }
     if (state?.error) {
@@ -666,7 +805,7 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
       icon: "copy",
       run: () => void navigator.clipboard.writeText(formatThread(thread, true)).then(() => new Notice("Thread copied.")),
     };
-    const reveal = resolution.kind === "resolved" ? () => this.plugin.revealThread(file, root.id) : null;
+    const reveal = resolution.kind === "resolved" ? () => this.plugin.revealThread(file, root.id, this.leafGroup()) : null;
     const quoteText = root.selected_text ?? "";
 
     let warning: string | null = null;
@@ -1134,7 +1273,7 @@ export class SidemarkSidebar extends ItemView implements HoverParent {
 
   /** Moves a thread to the passage selected in the note; returns whether it moved. */
   private async reanchorFromSelection(file: TFile, id: string): Promise<boolean> {
-    const anchor = await this.plugin.selectionAnchor(file);
+    const anchor = await this.plugin.selectionAnchor(file, this.leafGroup());
     if (!anchor) {
       new Notice("Select the new passage in the editor first.");
       return false;

@@ -738,14 +738,14 @@ describe("AnchorTracker.openThread", () => {
     const h = new Harness(TEXT, [commentOn(TEXT, "quick brown", "a")], NOTE, editor);
     h.tracker.openThread("a");
     expect(h.commentPaneUsed).toHaveBeenCalledWith(NOTE, editor);
-    expect(h.openSidebar).toHaveBeenCalledWith("a");
+    expect(h.openSidebar).toHaveBeenCalledWith("a", NOTE, editor);
   });
 
   it("still opens the thread when the editor isn't known", () => {
     const h = new Harness(TEXT, [commentOn(TEXT, "quick brown", "a")]);
     h.tracker.openThread("a");
     expect(h.commentPaneUsed).not.toHaveBeenCalled();
-    expect(h.openSidebar).toHaveBeenCalledWith("a");
+    expect(h.openSidebar).toHaveBeenCalledWith("a", NOTE, undefined);
   });
 });
 

@@ -6,10 +6,12 @@ import {
   MarkdownView,
   Notice,
   normalizePath,
+  Platform,
   Plugin,
   TFile,
   TFolder,
   type TAbstractFile,
+  type WorkspaceLeaf,
 } from "obsidian";
 import { anchorFieldsFor, type Resolution, resolveComment } from "./anchoring";
 import { detectOsUsername, resolveAuthorName, AUTHOR_OVERRIDE_KEY, FALLBACK_AUTHOR } from "./author";
@@ -70,6 +72,13 @@ import { type CommentsBackend, CommentsApi } from "./rest-comments";
 import { SidemarkSettingTab } from "./settings";
 import { DEFAULT_SETTINGS, parseSettings, settingsEffects, type SidemarkSettings } from "./settings-model";
 import { notePathFor } from "./sidecar-path";
+import {
+  duplicateUnboundLeaves,
+  pickSidebarLeaf,
+  readLeafGroup,
+  readLeafPinned,
+  type SidebarLeafDescriptor,
+} from "./sidebar-routing";
 import {
   type Draft,
   isSidebar,
@@ -180,10 +189,26 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
       callback: () => void this.openSidebar(),
     });
     this.addCommand({
+      id: "open-linked-comments",
+      name: "Open linked comments",
+      icon: "message-square",
+      checkCallback: (checking) => {
+        const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const file = activeView?.file;
+        if (!activeView || !file || file.extension !== "md" || Platform.isMobile) return false;
+        if (!checking) void this.openLinkedComments(activeView.leaf, file);
+        return true;
+      },
+    });
+    this.addCommand({
       id: "toggle-resolved",
       name: "Show or hide resolved threads",
       icon: "check-check",
-      callback: () => void this.openSidebar().then((view) => view?.toggleResolved()),
+      callback: () => {
+        const activeSidebar = this.app.workspace.getActiveViewOfType(SidebarView);
+        if (activeSidebar) activeSidebar.toggleResolved();
+        else void this.openSidebar().then((view) => view?.toggleResolved());
+      },
     });
     this.addCommand({
       id: "remove-resolved",
@@ -247,6 +272,27 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
             .setIcon("eye-off")
             .setChecked(!follows)
             .onClick(() => this.setFollowsComments(editor, !follows))
+        );
+      })
+    );
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, file, source, leaf) => {
+        if (
+          !(file instanceof TFile) ||
+          file.extension !== "md" ||
+          !leaf ||
+          isSidebar(leaf.view) ||
+          source === "sidebar-context-menu" ||
+          Platform.isMobile
+        ) {
+          return;
+        }
+        menu.addItem((item) =>
+          item
+            .setSection("view.linked")
+            .setTitle("Open comments")
+            .setIcon("message-square")
+            .onClick(() => void this.openLinkedComments(leaf, file))
         );
       })
     );
@@ -369,8 +415,7 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
   }
 
   threadAtCursor(notePath: string, id: string | null): void {
-    if (this.app.workspace.getActiveFile()?.path !== notePath) return;
-    for (const view of this.sidebars()) view.followCursor(id);
+    for (const view of this.sidebars()) view.followCursor(notePath, id);
   }
 
   showSuggestionsInline(): boolean {
@@ -474,7 +519,8 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
     }
     if (!this.settings.sidebarAdded) await this.updateSettings({ sidebarAdded: true });
     window.setTimeout(() => {
-      for (const extra of leaves().slice(1)) extra.detach();
+      const descriptors = leaves().map((leaf) => this.leafDescriptor(leaf));
+      for (const extra of duplicateUnboundLeaves(descriptors)) extra.detach();
     }, 2000);
   }
 
@@ -494,17 +540,74 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
       .filter(isSidebar);
   }
 
-  async openSidebar(focusId?: string): Promise<SidemarkSidebar | null> {
+  private leafDescriptor(leaf: WorkspaceLeaf): SidebarLeafDescriptor<WorkspaceLeaf> {
+    const viewStateFile = leaf.getViewState().state?.file;
+    const filePath = isSidebar(leaf.view)
+      ? (leaf.view.file?.path ?? null)
+      : typeof viewStateFile === "string"
+        ? viewStateFile
+        : null;
+    return {
+      leaf,
+      group: readLeafGroup(leaf),
+      pinned: readLeafPinned(leaf),
+      filePath,
+    };
+  }
+
+  private sourceLeafFor(targetPath: string | null, editor?: Editor): WorkspaceLeaf | null {
+    if (editor) {
+      for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+        if (leaf.view instanceof MarkdownView && leaf.view.editor === editor) return leaf;
+      }
+    }
+    const active = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (active && (!targetPath || active.file?.path === targetPath)) return active.leaf;
+    return null;
+  }
+
+  private async openLinkedComments(sourceLeaf: WorkspaceLeaf, file: TFile): Promise<SidemarkSidebar | null> {
+    const leaf = this.app.workspace.createLeafBySplit(sourceLeaf, "vertical");
+    await leaf.setViewState({
+      type: VIEW_TYPE_SIDEMARK,
+      active: true,
+      group: sourceLeaf,
+      state: { file: file.path },
+    });
+    return isSidebar(leaf.view) ? leaf.view : null;
+  }
+
+  async openSidebar(focusId?: string, notePath?: string, editor?: Editor): Promise<SidemarkSidebar | null> {
     const { workspace } = this.app;
-    let leaf = workspace.getLeavesOfType(VIEW_TYPE_SIDEMARK)[0];
+    const targetPath = notePath ?? this.activeNote()?.path ?? null;
+    const sourceLeaf = this.sourceLeafFor(targetPath, editor);
+    const sourceGroup = sourceLeaf ? readLeafGroup(sourceLeaf) : null;
+    const activeSidebarLeaf = workspace.getActiveViewOfType(SidebarView)?.leaf ?? null;
+    const descriptors = workspace.getLeavesOfType(VIEW_TYPE_SIDEMARK).map((leaf) => this.leafDescriptor(leaf));
+    let leaf = pickSidebarLeaf(descriptors, {
+      filePath: targetPath,
+      sourceGroup,
+      activeLeaf: notePath ? null : activeSidebarLeaf,
+    });
     if (!leaf) {
       const right = workspace.getRightLeaf(false);
       if (!right) return null;
       leaf = right;
-      await leaf.setViewState({ type: VIEW_TYPE_SIDEMARK, active: true });
+      await leaf.setViewState({
+        type: VIEW_TYPE_SIDEMARK,
+        active: true,
+        state: targetPath ? { file: targetPath } : undefined,
+      });
     }
     await workspace.revealLeaf(leaf);
+    if (leaf.isDeferred) await leaf.loadIfDeferred();
     const view = isSidebar(leaf.view) ? leaf.view : null;
+    if (view && (view.file?.path ?? null) !== targetPath) {
+      if (!view.isBound() || (sourceGroup !== null && view.leafGroup() === sourceGroup)) {
+        const targetFile = targetPath ? this.app.vault.getFileByPath(targetPath) : null;
+        await view.syncToFile(targetFile);
+      }
+    }
     if (view && focusId) view.focusThread(focusId);
     return view;
   }
@@ -523,6 +626,14 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
     return null;
   }
 
+  private groupedEditorFor(file: TFile, group?: string | null): Editor | undefined {
+    if (!group) return undefined;
+    for (const leaf of this.app.workspace.getGroupLeaves(group)) {
+      if (leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path) return leaf.view.editor;
+    }
+    return undefined;
+  }
+
   /**
    * The pane to show a note's thread in: the one its comments were last worked
    * from, while that pane still shows the note. Otherwise the active pane, if
@@ -530,10 +641,11 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
    * active — and failing that the first pane on the note. Panes that don't
    * follow selected comments are passed over unless every pane on the note is one.
    */
-  private commentViewFor(file: TFile): MarkdownView | null {
+  private commentViewFor(file: TFile, preferredGroup?: string | null): MarkdownView | null {
     const open = this.viewsOf(file);
     const editors = open.map((view) => view.editor);
     const editor = revealPane(editors, (pane) => this.followsComments(pane), [
+      this.groupedEditorFor(file, preferredGroup),
       this.commentPanes.paneFor(file.path, editors),
       this.app.workspace.getActiveViewOfType(MarkdownView)?.editor,
     ]);
@@ -637,10 +749,11 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
    * which one the user just selected in; the most recently active pane can.
    * Failing that, the note's comment pane, then any pane with a selection.
    */
-  async selectionAnchor(file: TFile): Promise<AnchorFields | null> {
+  async selectionAnchor(file: TFile, preferredGroup?: string | null): Promise<AnchorFields | null> {
     const open = this.viewsOf(file).map((view) => view.editor);
     const recent = this.app.workspace.getMostRecentLeaf()?.view;
     const editor = selectionPane(open, (pane) => pane.somethingSelected(), [
+      this.groupedEditorFor(file, preferredGroup),
       recent instanceof MarkdownView ? recent.editor : undefined,
       this.commentPanes.paneFor(file.path, open),
     ]);
@@ -658,12 +771,12 @@ export default class SidemarkPlugin extends Plugin implements EditorHost {
     }
     const from = editor.posToOffset(editor.getCursor("from"));
     this.commentPanes.remember(file.path, editor);
-    const view = await this.openSidebar();
+    const view = await this.openSidebar(undefined, file.path, editor);
     view?.startDraft({ filePath: file.path, anchor, from, kind });
   }
 
-  async revealThread(file: TFile, id: string): Promise<void> {
-    let view = this.commentViewFor(file);
+  async revealThread(file: TFile, id: string, preferredGroup?: string | null): Promise<void> {
+    let view = this.commentViewFor(file, preferredGroup);
     if (!view) {
       const leaf = this.app.workspace.getLeaf(false);
       await leaf.openFile(file);

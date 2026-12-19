@@ -62,7 +62,7 @@ export function fullyVisible(
 
 export interface EditorHost {
   readonly store: SidecarStore;
-  openSidebar(focusId?: string): unknown;
+  openSidebar(focusId?: string, notePath?: string, editor?: Editor): unknown;
   /** A comment in `editor` was worked with, so the sidebar shows the note's threads in that pane. */
   commentPaneUsed(notePath: string, editor: Editor): void;
   /** Lets the sidebar read live anchor positions; returns an unregister function. */
@@ -317,7 +317,7 @@ export class AnchorTracker {
   openThread(id: string): void {
     const editor = this.editor;
     if (this.notePath && editor) this.host.commentPaneUsed(this.notePath, editor);
-    void this.host.openSidebar(id);
+    void this.host.openSidebar(id, this.notePath ?? undefined, editor);
   }
 
   /** Rebuilds decorations, e.g. after a display setting changed. */
